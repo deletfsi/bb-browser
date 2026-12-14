@@ -42,17 +42,6 @@ function nextPorts(): { daemonPort: number; cdpPort: number } {
 // Helpers
 // ---------------------------------------------------------------------------
 
-function findTsx(): string {
-  const candidates = [
-    path.resolve(__dirname, "../../../../node_modules/.bin/tsx"),
-    path.resolve(__dirname, "../../../node_modules/.bin/tsx"),
-  ];
-  for (const c of candidates) {
-    if (existsSync(c)) return c;
-  }
-  return "tsx";
-}
-
 function startFakeCdp(port: number): Promise<Server> {
   return new Promise((resolve, reject) => {
     const server = createServer((req, res) => {
@@ -85,8 +74,8 @@ function stopFakeCdp(server: Server): Promise<void> {
 function spawnDaemon(port: number, cdpPort: number): ChildProcess {
   const sourceEntry = path.resolve(__dirname, "../index.ts");
   return spawn(
-    findTsx(),
-    [sourceEntry, "--port", String(port), "--cdp-port", String(cdpPort)],
+    process.execPath,
+    ["--import", import.meta.resolve("tsx"), sourceEntry, "--port", String(port), "--cdp-port", String(cdpPort)],
     { stdio: "pipe", env: { ...process.env } },
   );
 }
@@ -144,7 +133,7 @@ describe("daemon lifecycle (no Chrome needed)", () => {
   let fakeCdp: Server | null = null;
 
   afterEach(async () => {
-    // Kill the actual daemon process (from daemon.json PID, not tsx wrapper PID)
+    // Clean up only this test daemon.
     try {
       const raw = await readFile(DAEMON_JSON, "utf8");
       const info = JSON.parse(raw);
@@ -153,7 +142,7 @@ describe("daemon lifecycle (no Chrome needed)", () => {
       }
     } catch {}
 
-    // Also kill the tsx wrapper
+    // Cover early startup failures before the PID was recorded.
     if (daemon && !daemon.killed && daemon.exitCode === null) {
       await killDaemon(daemon);
     }
@@ -180,7 +169,7 @@ describe("daemon lifecycle (no Chrome needed)", () => {
     assert.equal(info.port, daemonPort);
     assert.equal(typeof info.token, "string");
     assert.ok((info.token as string).length > 0);
-    // Note: daemon.pid is tsx wrapper PID, info.pid is the actual daemon PID
+    // The loader runs in the same Node process as the daemon.
     assert.ok(info.pid as number > 0, "daemon PID should be positive");
   });
 
@@ -199,16 +188,26 @@ describe("daemon lifecycle (no Chrome needed)", () => {
     assert.equal(typeof status.uptime, "number");
   });
 
-  it("daemon.json is deleted on graceful shutdown (SIGTERM)", async () => {
+  it("daemon.json is deleted on graceful shutdown", async () => {
     const { daemonPort, cdpPort } = nextPorts();
     await cleanupDaemonJson();
     fakeCdp = await startFakeCdp(cdpPort);
     daemon = spawnDaemon(daemonPort, cdpPort);
-    await waitForDaemonJson();
+    const info = await waitForDaemonJson();
 
     assert.ok(existsSync(DAEMON_JSON));
 
-    await killDaemon(daemon);
+    if (process.platform === "win32") {
+      // SIGTERM is a hard kill on Windows. Exercise the same cleanup via HTTP.
+      const response = await fetch("http://127.0.0.1:" + daemonPort + "/shutdown", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + info.token },
+        signal: AbortSignal.timeout(3000),
+      });
+      assert.equal(response.status, 200);
+    } else {
+      await killDaemon(daemon);
+    }
     daemon = null;
     await new Promise((r) => setTimeout(r, 500));
 
@@ -223,7 +222,7 @@ describe("daemon lifecycle (no Chrome needed)", () => {
     const info = await waitForDaemonJson();
     const oldPid = info.pid;
 
-    // Kill the actual daemon PID (not tsx wrapper)
+    // Force the daemon to exit without cleanup.
     try { process.kill(oldPid as number, "SIGKILL"); } catch {}
     daemon.kill("SIGKILL");
     await new Promise((r) => setTimeout(r, 1000));
